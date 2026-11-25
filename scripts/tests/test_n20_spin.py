@@ -28,9 +28,12 @@ class N20PolicyTests(unittest.TestCase):
             using n20::CommandResult;
             using n20::LineAction;
             using n20::LineBuffer;
+            using n20::MovePacket;
             using n20::Output;
+            using n20::Packet;
             using n20::Sanitize;
             using n20::SpinPolicy;
+            using n20::TorquePacket;
 
             LineAction Feed(LineBuffer* line, const char* text) {
                 LineAction last = LineAction::kNone;
@@ -168,6 +171,75 @@ class N20PolicyTests(unittest.TestCase):
                 assert(n20::kMaxDutyPercent <= 30);
                 assert(n20::kMaxRunMs <= 800);
                 assert(n20::kRampMs < n20::kMaxRunMs);
+
+                assert(Feed(&line, "motor left\n") == LineAction::kLeft);
+                assert(Feed(&line, "motor right\n") == LineAction::kRight);
+                assert(Feed(&line, "motor both\n") == LineAction::kBoth);
+                assert(Feed(&line, "head left\n") == LineAction::kHeadLeft);
+                assert(Feed(&line, "head right\n") == LineAction::kHeadRight);
+                assert(Feed(&line, "head center\n") == LineAction::kHeadCenter);
+                assert(Feed(&line, "head stop\n") == LineAction::kHeadStop);
+                assert(Feed(&line, "head left \n") == LineAction::kReject);
+
+                SpinPolicy motion;
+                assert(motion.Apply(LineAction::kRight, 0) == CommandResult::kStarted);
+                Output right = motion.OutputNow(200);
+                assert(right.stby && !right.ain1 && right.bin1 && !right.bin2 && !right.head);
+                assert(motion.Apply(LineAction::kHeadLeft, 100) == CommandResult::kRejected);
+                assert(motion.wheels());
+                assert(motion.Apply(LineAction::kHeadStop, 100) == CommandResult::kStopped);
+                assert(motion.wheels());
+                assert(motion.Apply(LineAction::kStop, 100) == CommandResult::kStopped);
+                assert(!motion.running());
+
+                assert(motion.Apply(LineAction::kBoth, 0) == CommandResult::kStarted);
+                Output wheels = motion.OutputNow(200);
+                assert(wheels.ain1 && wheels.bin1 && wheels.stby && !wheels.head);
+                motion.NoteDeadline();
+                assert(motion.ConsumeTimeout());
+
+                assert(motion.Apply(LineAction::kHeadRight, 0) == CommandResult::kStarted);
+                Output head = motion.OutputNow(100);
+                assert(head.head && !head.stby && head.duty_percent == 0);
+                assert(head.head_position == n20::kServoCenter + n20::kServoNudge);
+                assert(motion.Apply(LineAction::kBoth, 100) == CommandResult::kRejected);
+                assert(motion.head());
+                assert(motion.Apply(LineAction::kStop, 100) == CommandResult::kStopped);
+                assert(motion.head());
+                assert(motion.Apply(LineAction::kHeadStop, 100) == CommandResult::kStopped);
+                assert(!motion.running());
+                assert(!motion.ConsumeTimeout());
+
+                assert(motion.Apply(LineAction::kHeadCenter, 0) == CommandResult::kStarted);
+                assert(motion.OutputNow(10).head_position == n20::kServoCenter);
+                assert(!motion.OutputNow(800).head);
+                assert(motion.ConsumeTimeout());
+
+                Packet torque_off = TorquePacket(false);
+                assert(torque_off.len == 8);
+                assert(torque_off.bytes[2] == n20::kServoId);
+                assert(torque_off.bytes[3] == 4);
+                assert(torque_off.bytes[4] == 0x03);
+                assert(torque_off.bytes[5] == n20::kTorqueAddr);
+                assert(torque_off.bytes[6] == 0);
+                assert(torque_off.bytes[7] == 0xCF);
+                Packet move = MovePacket(n20::kServoCenter);
+                assert(move.len == 13);
+                assert(move.bytes[5] == n20::kGoalPosAddr);
+                assert(move.bytes[6] == 0x01 && move.bytes[7] == 0xFF);
+                assert(move.bytes[10] == 0 && move.bytes[11] == 200);
+                int sum = 0;
+                for (int i = 2; i < move.len - 1; ++i) {
+                    sum += move.bytes[i];
+                }
+                assert(move.bytes[move.len - 1] == static_cast<uint8_t>(~sum));
+                Output mixed = head;
+                mixed.stby = true;
+                mixed.ain1 = true;
+                mixed.duty_percent = 30;
+                Output rejected_mix = Sanitize(mixed);
+                assert(!rejected_mix.head && !rejected_mix.stby);
+
                 std::puts("ok");
                 return 0;
             }
@@ -203,7 +275,12 @@ class N20SourceTests(unittest.TestCase):
             "MOTOR_AIN1_GPIO": 8,
             "MOTOR_AIN2_GPIO": 9,
             "MOTOR_PWMA_GPIO": 10,
+            "MOTOR_BIN1_GPIO": 11,
+            "MOTOR_BIN2_GPIO": 12,
+            "MOTOR_PWMB_GPIO": 13,
             "MOTOR_STBY_GPIO": 42,
+            "SERVO_TX_GPIO": 17,
+            "SERVO_RX_GPIO": 39,
         }
         for name, number in pins.items():
             self.assertIn(f"#define {name} GPIO_NUM_{number}", gc9a01)
@@ -215,8 +292,8 @@ class N20SourceTests(unittest.TestCase):
         still_used = {
             0, 4, 5, 6, 7, 15, 16, 18, 19, 20, 21, 35, 36, 37, 40, 41, 43, 44, 45, 47, 48
         }
-        reserved = {1, 2, 3, 11, 12, 13, 14, 17, 38, 39, 46}
-        motor = {8, 9, 10, 42}
+        reserved = {1, 2, 3, 14, 38, 46}
+        motor = {8, 9, 10, 11, 12, 13, 17, 39, 42}
         self.assertTrue(motor.isdisjoint(still_used))
         self.assertTrue(motor.isdisjoint(reserved))
 
@@ -236,7 +313,7 @@ class N20SourceTests(unittest.TestCase):
             #define BIT25 BIT(25)
             #include "soc/soc_caps.h"
             int main(void) {
-                const int pins[] = {8, 9, 10, 42};
+                const int pins[] = {8, 9, 10, 11, 12, 13, 17, 42};
                 for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
                     unsigned long long bit = 1ULL << pins[i];
                     if ((SOC_GPIO_VALID_OUTPUT_GPIO_MASK & bit) == 0) {
@@ -275,6 +352,9 @@ class N20SourceTests(unittest.TestCase):
         self.assertNotIn("AddUserOnlyTool", driver)
         self.assertIn("LEDC_TIMER_1", driver)
         self.assertIn("LEDC_CHANNEL_1", driver)
+        self.assertIn("LEDC_CHANNEL_2", driver)
+        self.assertIn("UART_NUM_1", driver)
+        self.assertNotIn("UART_NUM_0", driver)
         self.assertNotIn("LEDC_TIMER_0", driver)
         self.assertNotIn("LEDC_CHANNEL_0", driver)
 

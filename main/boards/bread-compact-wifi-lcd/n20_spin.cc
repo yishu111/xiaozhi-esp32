@@ -10,6 +10,7 @@
 
 #include <driver/gpio.h>
 #include <driver/ledc.h>
+#include <driver/uart.h>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_ota_ops.h>
@@ -19,6 +20,7 @@
 #include <hal/gpio_types.h>
 
 #include "config.h"
+#include "sdkconfig.h"
 
 #if !defined(CONFIG_LCD_GC9A01_240X240)
 
@@ -30,7 +32,17 @@ void InitializeN20Spin() {}
 static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_AIN1_GPIO), "AIN1 is not an output GPIO");
 static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_AIN2_GPIO), "AIN2 is not an output GPIO");
 static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_PWMA_GPIO), "PWMA is not an output GPIO");
+static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_BIN1_GPIO), "BIN1 is not an output GPIO");
+static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_BIN2_GPIO), "BIN2 is not an output GPIO");
+static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_PWMB_GPIO), "PWMB is not an output GPIO");
 static_assert(GPIO_IS_VALID_OUTPUT_GPIO(MOTOR_STBY_GPIO), "STBY is not an output GPIO");
+static_assert(GPIO_IS_VALID_OUTPUT_GPIO(SERVO_TX_GPIO), "servo TX is not an output GPIO");
+static_assert(GPIO_IS_VALID_GPIO(SERVO_RX_GPIO), "servo RX is not a GPIO");
+static_assert(SERVO_TX_GPIO != GPIO_NUM_43 && SERVO_RX_GPIO != GPIO_NUM_44,
+              "servo UART collides with the download console");
+#if CONFIG_ESP_CONSOLE_UART_NUM == 1
+#error "SC09 uses UART1, which is the console"
+#endif
 
 namespace {
 
@@ -60,7 +72,11 @@ public:
         if (ready_) {
             ready_ = CreateTimers();
         }
-        ESP_LOGI(TAG, "idle stby=0 duty=0; commands are 'motor start' and 'motor stop'");
+        servo_ready_ = ConfigureServo();
+        ESP_LOGI(TAG,
+                 "idle stby=0 duty=0 servo=%d; motor start|left|right|both|stop, head "
+                 "left|right|center|stop",
+                 servo_ready_ ? 1 : 0);
         if (!ready_) {
             ESP_LOGE(TAG, "motor io unavailable");
         }
@@ -85,7 +101,8 @@ private:
             return false;
         }
         if (!DriveLow(MOTOR_AIN1_GPIO) || !DriveLow(MOTOR_AIN2_GPIO) ||
-            !DriveLow(MOTOR_PWMA_GPIO)) {
+            !DriveLow(MOTOR_PWMA_GPIO) || !DriveLow(MOTOR_BIN1_GPIO) || !DriveLow(MOTOR_BIN2_GPIO) ||
+            !DriveLow(MOTOR_PWMB_GPIO)) {
             DriveLow(MOTOR_STBY_GPIO);
             return false;
         }
@@ -116,7 +133,45 @@ private:
             DriveLow(MOTOR_STBY_GPIO);
             return false;
         }
+        ledc_channel_config_t channel_b = channel;
+        channel_b.gpio_num = MOTOR_PWMB_GPIO;
+        channel_b.channel = LEDC_CHANNEL_2;
+        channel_b.duty = 0;
+        err = ledc_channel_config(&channel_b);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ledc channel B failed: %s", esp_err_to_name(err));
+            DriveLow(MOTOR_STBY_GPIO);
+            return false;
+        }
         ApplyOutput(n20::Output{});
+        return true;
+    }
+
+    bool ConfigureServo() {
+        uart_config_t cfg = {};
+        cfg.baud_rate = n20::kServoBaud;
+        cfg.data_bits = UART_DATA_8_BITS;
+        cfg.parity = UART_PARITY_DISABLE;
+        cfg.stop_bits = UART_STOP_BITS_1;
+        cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+        cfg.source_clk = UART_SCLK_DEFAULT;
+        esp_err_t err = uart_driver_install(UART_NUM_1, 256, 256, 0, nullptr, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "servo uart install failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        err = uart_param_config(UART_NUM_1, &cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "servo uart config failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        err = uart_set_pin(UART_NUM_1, SERVO_TX_GPIO, SERVO_RX_GPIO, UART_PIN_NO_CHANGE,
+                           UART_PIN_NO_CHANGE);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "servo uart pins failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        // TX idles high. No packet is sent, so the horn does not move.
         return true;
     }
 
@@ -177,18 +232,47 @@ private:
         n20::Output out = n20::Sanitize(raw);
         if (!out.stby) {
             gpio_set_level(MOTOR_STBY_GPIO, 0);
-            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
-            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+            SetPwm(LEDC_CHANNEL_1, 0);
+            SetPwm(LEDC_CHANNEL_2, 0);
             gpio_set_level(MOTOR_AIN1_GPIO, 0);
             gpio_set_level(MOTOR_AIN2_GPIO, 0);
+            gpio_set_level(MOTOR_BIN1_GPIO, 0);
+            gpio_set_level(MOTOR_BIN2_GPIO, 0);
             return;
         }
-        gpio_set_level(MOTOR_AIN1_GPIO, 1);
+        gpio_set_level(MOTOR_AIN1_GPIO, out.ain1 ? 1 : 0);
         gpio_set_level(MOTOR_AIN2_GPIO, 0);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, DutyTicks(out.duty_percent));
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+        gpio_set_level(MOTOR_BIN1_GPIO, out.bin1 ? 1 : 0);
+        gpio_set_level(MOTOR_BIN2_GPIO, 0);
+        SetPwm(LEDC_CHANNEL_1, out.ain1 ? out.duty_percent : 0);
+        SetPwm(LEDC_CHANNEL_2, out.bin1 ? out.duty_percent : 0);
         gpio_set_level(MOTOR_STBY_GPIO, 1);
     }
+
+    void SetPwm(ledc_channel_t channel, int duty_percent) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, DutyTicks(duty_percent));
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+    }
+
+    void WriteServo(const n20::Packet& packet) {
+        if (!servo_ready_ || packet.len <= 0) {
+            return;
+        }
+        uart_flush_input(UART_NUM_1);
+        uart_write_bytes(UART_NUM_1, packet.bytes, packet.len);
+        uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(20));
+        // The 1 kΩ single wire echoes our own bytes, then the servo may answer.
+        // Drop both. A missing answer must not block the stop timer.
+        uint8_t discarded[32];
+        uart_read_bytes(UART_NUM_1, discarded, sizeof(discarded), pdMS_TO_TICKS(5));
+    }
+
+    void SendHead(int position) {
+        WriteServo(n20::TorquePacket(true));
+        WriteServo(n20::MovePacket(position));
+    }
+
+    void SendHeadOff() { WriteServo(n20::TorquePacket(false)); }
 
     bool ArmTimers() {
         esp_timer_stop(deadline_timer_);
@@ -217,12 +301,31 @@ private:
         }
     }
 
+    static bool IsWheel(n20::LineAction action) {
+        return action == n20::LineAction::kStart || action == n20::LineAction::kLeft ||
+               action == n20::LineAction::kRight || action == n20::LineAction::kBoth;
+    }
+
+    static bool IsHead(n20::LineAction action) {
+        return action == n20::LineAction::kHeadLeft || action == n20::LineAction::kHeadRight ||
+               action == n20::LineAction::kHeadCenter;
+    }
+
+    void ReleaseHeadIfTimedOut(bool was_head, bool timed_out) {
+        if (timed_out && was_head) {
+            SendHeadOff();
+        }
+    }
+
     void OnRamp() {
         bool timed_out = false;
+        bool was_head = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            was_head = policy_.head();
             ApplyOutput(policy_.OutputNow(NowMs()));
             timed_out = policy_.ConsumeTimeout();
+            ReleaseHeadIfTimedOut(was_head, timed_out);
             if (timed_out) {
                 esp_timer_stop(deadline_timer_);
             }
@@ -235,11 +338,14 @@ private:
 
     void OnDeadline() {
         bool timed_out = false;
+        bool was_head = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            was_head = policy_.head();
             policy_.NoteDeadline();
             timed_out = policy_.ConsumeTimeout();
             ApplyOutput(policy_.OutputNow(NowMs()));
+            ReleaseHeadIfTimedOut(was_head, timed_out);
             if (timed_out) {
                 esp_timer_stop(ramp_timer_);
             }
@@ -252,11 +358,20 @@ private:
     void Handle(n20::LineAction action) {
         const char* log = nullptr;
         bool warn = false;
+        bool started = false;
+        int head_position = -1;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (action == n20::LineAction::kStart) {
+            if (IsWheel(action) || IsHead(action)) {
+                const bool head = IsHead(action);
                 if (!ready_) {
                     log = "start refused: motor io unavailable";
+                    warn = true;
+                } else if (head && !servo_ready_) {
+                    log = "start refused: servo uart unavailable";
+                    warn = true;
+                } else if ((head && policy_.wheels()) || (!head && policy_.head())) {
+                    log = "rejected";
                     warn = true;
                 } else if (policy_.running()) {
                     log = "busy deadline unchanged";
@@ -264,15 +379,44 @@ private:
                     log = "start refused: timer arm failed";
                     warn = true;
                 } else {
-                    policy_.Apply(n20::LineAction::kStart, NowMs());
-                    ApplyOutput(policy_.OutputNow(NowMs()));
+                    policy_.Apply(action, NowMs());
+                    n20::Output out = policy_.OutputNow(NowMs());
+                    ApplyOutput(out);
+                    if (head) {
+                        head_position = out.head_position;
+                        SendHead(out.head_position);
+                    }
+                    started = true;
                     log = "start";
                 }
             } else if (action == n20::LineAction::kStop) {
-                DisarmTimers();
-                policy_.Apply(n20::LineAction::kStop, NowMs());
-                ApplyOutput(n20::Output{});
-                log = "stop";
+                if (policy_.head()) {
+                    log = "stop ignored while head moves";
+                    warn = true;
+                } else {
+                    DisarmTimers();
+                    policy_.Apply(n20::LineAction::kStop, NowMs());
+                    if (ready_) {
+                        ApplyOutput(policy_.OutputNow(NowMs()));
+                    }
+                    log = "stop";
+                }
+            } else if (action == n20::LineAction::kHeadStop) {
+                if (policy_.wheels()) {
+                    log = "head stop ignored while wheels move";
+                    warn = true;
+                } else {
+                    const bool was_head = policy_.head();
+                    DisarmTimers();
+                    policy_.Apply(n20::LineAction::kHeadStop, NowMs());
+                    if (was_head) {
+                        SendHeadOff();
+                    }
+                    if (ready_) {
+                        ApplyOutput(policy_.OutputNow(NowMs()));
+                    }
+                    log = "head stop";
+                }
             } else if (action == n20::LineAction::kReject) {
                 log = "rejected";
                 warn = true;
@@ -283,7 +427,9 @@ private:
         }
         if (warn) {
             ESP_LOGW(TAG, "%s", log);
-        } else if (strcmp(log, "start") == 0) {
+        } else if (head_position >= 0) {
+            ESP_LOGI(TAG, "head pos=%d run_ms=%d", head_position, n20::kMaxRunMs);
+        } else if (started) {
             ESP_LOGI(TAG, "start duty_max=%d run_ms=%d", n20::kMaxDutyPercent, n20::kMaxRunMs);
         } else {
             ESP_LOGI(TAG, "%s", log);
@@ -329,6 +475,7 @@ private:
     esp_timer_handle_t ramp_timer_ = nullptr;
     esp_timer_handle_t deadline_timer_ = nullptr;
     bool ready_ = false;
+    bool servo_ready_ = false;
 };
 
 }  // namespace

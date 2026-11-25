@@ -15,7 +15,7 @@
 - MAX98357：DOUT GPIO7，BCLK GPIO15，LRCK GPIO16
 - GC9A01：背光 GPIO42，MOSI GPIO47，CLK GPIO21，DC GPIO40，RST GPIO45，CS GPIO41
 - BOOT GPIO0，板载 LED GPIO48
-- TB6612 A 路（只在 GC9A01 变体）：AIN1 GPIO8，AIN2 GPIO9，PWMA GPIO10，STBY GPIO42。STBY 默认输出低
+- TB6612（只在 GC9A01 变体）：A 路 AIN1 GPIO8、AIN2 GPIO9、PWMA GPIO10；B 路 BIN1 GPIO11、BIN2 GPIO12、PWMB GPIO13；STBY GPIO42，默认输出低。头部 SC09 用 UART1，TX GPIO17（串 1 kΩ），RX GPIO39
 - 这块 7 针圆屏没有 BLK，背光跟着 VCC。GC9A01 变体不再把 GPIO42 配成背光 PWM
 - GPIO18 仍是原来的测试台灯，不要改接电机
 
@@ -73,34 +73,48 @@ Kconfig 只有一条 `CUSTOM_WAKE_WORD`，写的是 `hi taky` / hi Taky，给没
 
 产物在 `build/`。本仓库的构建说明到此为止，不要在没有确认 bootloader 的情况下把镜像写进 XMC 闪存的板子。
 
-## 单路 N20 试转
+## 两路 N20 和头部舵机试转
 
-只给 TB6612 的 A 路，而且只在 GC9A01 变体里打开。ST7789 变体仍用 GPIO42 做背光，不初始化电机。
+只在 GC9A01 变体里打开。ST7789 变体仍用 GPIO42 做背光，不初始化电机和舵机。
 
-ESP32-S3 数据手册 v2.2 把 GPIO46 的 IO MUX 功能标成 I/O/T，IDF `release/v6.1` 的 `SOC_GPIO_VALID_OUTPUT_GPIO_MASK` 也包含它（`soc_caps.h` 写着 “No GPIO is input only”）。`GPIO_IS_VALID_OUTPUT_GPIO` 因此认 GPIO46 为输出。这次不用它。这块 7 针屏没有 BLK，背光跟着 VCC，原来配在 GPIO42 上的背光 PWM 没有接到屏。GC9A01 变体改为不启动这块 PWM，把 GPIO42 用作 STBY。AIN1/AIN2/PWMA/STBY 在编译期用 `GPIO_IS_VALID_OUTPUT_GPIO` 检查。
+ESP32-S3 数据手册 v2.2 把 GPIO46 的 IO MUX 功能标成 I/O/T，IDF `release/v6.1` 的 `SOC_GPIO_VALID_OUTPUT_GPIO_MASK` 也包含它。这次不用它。这块 7 针屏没有 BLK，背光跟着 VCC。GC9A01 变体不启动背光 PWM，GPIO42 只做 STBY，由固件拉低。不要把 STBY 接到 3V3。新增输出脚在编译期用 `GPIO_IS_VALID_OUTPUT_GPIO` 检查。
 
-启停不走 MCP，也不走语音：当前本地服务器把 `tools/list` 里的普通工具交给模型，没有单独的手动调用入口。电机若注册成普通工具，对话就可能让它转。这里只认串口整行命令。
+舵机总线是 UART1，TX=GPIO17、RX=GPIO39，不占用 USB（GPIO19/20）和下载串口 UART0（GPIO43/44）。编译期如果控制台被配成 UART1，这一版编不过。
 
-在已经打印下面这行的同一个串口里输入，行尾回车。开机时串口里已有的字节会丢掉，所以要先看到这行再输入。
+启停不走 MCP，也不走语音：当前本地服务器把 `tools/list` 里的普通工具交给模型。电机或舵机若注册成普通工具，对话开始就可能让它动。这里只认串口整行命令。
+
+开机和复位后 STBY 为低，两路 PWM 为 0，方向脚为低，舵机总线上不发任何字节。串口里已有的字节会丢掉。先看到 `idle` 再输入，行尾回车。
 
 ```text
 I (...) N20Spin: running app <分区名> at 0x<地址>
-I (...) N20Spin: idle stby=0 duty=0; commands are 'motor start' and 'motor stop'
+I (...) N20Spin: idle stby=0 duty=0 servo=1; motor start|left|right|both|stop, head left|right|center|stop
 ```
 
-先等到 `idle` 这一行再输入。分区名是 `ota_0` 或 `ota_1`，地址以这次启动打印的为准。分区表里 `ota_0` 在 `0x20000`、大小 `0x3f0000`，`ota_1` 从 `0x410000` 开始、同样 `0x3f0000`。若初始化失败，后面还会有 `motor io unavailable`，这时不要给 VM 上电。
+| 输入 | 结果 |
+| --- | --- |
+| `motor start` 或 `motor left` | 只开 A 路，200 ms 内升到不超过 30%，800 ms 到点停。运行中再发不会改截止时间 |
+| `motor right` | 只开 B 路，同样的斜坡和时限 |
+| `motor both` | A、B 一起，同样的斜坡和时限。这是两个轮子，不含舵机 |
+| `motor stop` | 立刻关掉正在转的轮子。头部若在动，这条不停头部 |
+| `head left` / `head right` / `head center` | 只动舵机，目标 447 / 575 / 511（中心 511，左右各 64 步）。日志 `head pos=<位置> run_ms=800`。轮子保持停，STBY 保持低 |
+| `head stop` | 立刻关舵机扭矩。轮子若在转，这条不停轮子 |
+| 其它非空行 | `rejected`，输出不变 |
 
-| 输入 | 结果 | 日志 |
-| --- | --- | --- |
-| `motor start` | 占空比在 200 ms 内升到不超过 30%，到 800 ms 必定停下。运行中再发 start 不会改截止时间 | `start duty_max=30 run_ms=800`，到点 `timeout stop` |
-| `motor stop` | 立刻 STBY 低、PWM 0、AIN1/AIN2 低 | `stop` |
-| 其它非空行 | 输出不变 | `rejected` |
+轮子在动时再发头部命令会被拒绝，头部在动时再发轮子命令也会被拒绝，避免桥和舵机同时顶在堵转上。没有编码器，也没有读舵机回包，固件不能判断是不是已经堵住。30% 和 800 ms 写死，串口改不了。
 
-方向固定为 AIN1 高、AIN2 低。没有编码器，固件不能判断堵转，也不能靠软件保证轮子一定转得起来。30% 和 800 ms 写死在固件里，串口参数改不了。
+舵机协议是飞特 SCSCL（Waveshare SC09 示例同款）：ID=1，位置 0–1023，写寄存器 42 的目标位置，地址 40 写 0 关扭矩。波特率用示例里的 **1000000 8N1**，不改 EEPROM 里的 ID 或波特率。速度字段写 200 步/秒：写 0 在这个协议里表示最高速，示例里的 1500 对第一次试转太快。到 800 ms 即使串口已经断开也会关扭矩，所以不会一直顶住。GPIO17 只按 1 kΩ 串联的接法使用，固件不加电平转换。舵机 5.5 V 是独立电源，不从 ESP32 的 3V3 取。
 
-接线只认丝印，不认线色：GPIO8→AIN1，GPIO9→AIN2，GPIO10→PWMA，GPIO42→STBY，板子 3V3→TB6612 VCC，MT3608 #1 的 5.5V→VM，各模块 GND 连到一起。电机插头只接 M1/M2 到 AO1/AO2。编码器 VCC、C1、C2、GND 这次不接。不要把 STBY 接到 3V3，不要动 GPIO11/12/13、GPIO18，也不要接 GPIO46。圆屏背光仍由模块 VCC 供电，不经过 GPIO42。
+| 信号 | GPIO |
+| --- | --- |
+| AIN1 / AIN2 / PWMA | 8 / 9 / 10 |
+| BIN1 / BIN2 / PWMB | 11 / 12 / 13 |
+| STBY | 42，空闲为低 |
+| SC09 TX / RX | 17 / 39，UART1 |
+| 灯 | 18，不动 |
 
-烧录前先断开 VM（电机桥没有电机电源就不会转）。不要整片擦除，不要写 bootloader、分区表、`otadata`（`0xd000`）、NVS（`0x9000`）或 assets（`0x800000`）。现有固件在版本检查成功后打印 `Running partition: ota_0` 或 `ota_1`；只把 `app.bin` 写到对应的 `0x20000` 或 `0x410000`。看不到这一行就不要猜槽位。VM 仍断开时确认出现 `idle`，轮子悬空后再给 VM，并确认它自己不转，然后才发 `motor start`。
+接线只认丝印：板子 3V3→TB6612 VCC，MT3608 #1 的 5.5V→VM 和舵机电源，各模块 GND 连到一起。GPIO17 串 1 kΩ 再接到单总线，GPIO39 直接接同一根线。不要动 GPIO46，不要接触摸（14/38）和编码器（1/2）。
+
+烧录前先断开 VM 和舵机电源。不要整片擦除，不要写 bootloader、分区表、`otadata`（`0xd000`）、NVS（`0x9000`）或 assets（`0x800000`）。只把 `app.bin` 写到当前运行槽。`ota_0` 在 `0x20000`。电源仍断开时确认出现 `idle`，轮子悬空、舵机卸下负载后再上电，确认自己不动，然后一次只发一条命令。
 
 不要为了这次试转重打 assets。GC9A01 变体的编译期 OTA 地址是 `http://192.168.31.199:8003/xiaozhi/ota/`。NVS 里如果存着别的 `wifi/ota_url`，那个值优先；只有空值或已经失效的 `192.168.31.73` 才用这份默认。唤醒词阈值若已在设备 assets 里单独改过，以设备上的那份为准。源码里的 `gc9a01_wake_commands.json` 仍是 `0.2`。
 
